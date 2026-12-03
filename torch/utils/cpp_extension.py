@@ -534,6 +534,7 @@ _SYCL_DLINK_FLAGS = [
 ]
 
 JIT_EXTENSION_VERSIONER = ExtensionVersioner()
+_JIT_BUILT_VERSIONS: dict[tuple[str, str], int] = {}
 
 PLAT_TO_VCVARS = {
     'win32' : 'x86',
@@ -2530,6 +2531,9 @@ def _jit_compile(name,
             logger.info('Bumping to version %s and re-building as %s_v%s...', version, name, version)
         name = f'{name}_v{version}'
 
+    # Reserved versions can finish building out of order.
+    build_key = (build_directory, name)
+
     # Hold an OS-level advisory lock (via filelock) rather than a lock file
     # whose mere existence blocks: the kernel releases the lock if the holder
     # is killed, so a builder terminated by SIGKILL/OOM/Slurm no longer leaves
@@ -2538,7 +2542,7 @@ def _jit_compile(name,
     # lock rechecks the version and (re)builds, so a crashed build is retried
     # by the next process instead of leaving waiters to load a partial module.
     with FileLock(os.path.join(build_directory, 'lock')):
-        if version != old_version:
+        if _JIT_BUILT_VERSIONS.get(build_key) != version:
             if IS_HIP_EXTENSION and (with_cuda or with_cudnn):
                 from .hipify import hipify_python
                 from .hipify.hipify_python import GeneratedFileCleaner
@@ -2600,6 +2604,7 @@ def _jit_compile(name,
                     with_cuda=with_cuda,
                     with_sycl=with_sycl,
                     is_standalone=is_standalone)
+            _JIT_BUILT_VERSIONS[build_key] = version
         elif verbose:
             logger.debug('No modifications detected for re-loaded extension module %s, skipping build step...', name)
 

@@ -1,6 +1,7 @@
 # Owner(s): ["module: cpp-extensions"]
 
 import glob
+import json
 import locale
 import os
 import random
@@ -14,6 +15,8 @@ import tempfile
 import threading
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest import mock
 
 import torch
@@ -172,6 +175,84 @@ class TestCppExtensionJIT(_TestCppExtensionJITBase):
         self.assertIsNone(doubler.get().grad)
         self.assertEqual(doubler.get().sum(), 4)
         self.assertEqual(doubler.forward().sum(), 8)
+
+    def test_jit_retries_after_failed_build(self):
+        with tempfile.TemporaryDirectory(prefix="jit_retry_") as build_dir:
+            source = Path(build_dir) / "retry.cpp"
+            options = dict(
+                name=Path(build_dir).name,
+                sources=[str(source)],
+                build_directory=build_dir,
+                is_python_module=False,
+                is_standalone=True,
+            )
+            # A previous process can leave a valid executable at the target path.
+            source.write_text("int main() { return 3; }\n")
+            script = "import json, sys\nfrom torch.utils.cpp_extension import load\nload(**json.loads(sys.argv[1]))"
+            subprocess.run([sys.executable, "-c", script, json.dumps(options)], check=True)
+
+            source.write_text('#include "retry_value.h"\nint main() { return RETRY_VALUE; }\n')
+            with self.assertRaisesRegex(RuntimeError, "retry_value.h"):
+                torch.utils.cpp_extension.load(**options)
+
+            (source.parent / "retry_value.h").write_text("#define RETRY_VALUE 13\n")
+            executable = torch.utils.cpp_extension.load(**options)
+            self.assertEqual(subprocess.run([executable]).returncode, 13)
+
+    def test_jit_reuses_version_that_finished_before_an_older_build(self):
+        ext = torch.utils.cpp_extension
+        older_reserved = threading.Event()
+        release_older = threading.Event()
+        bump_version = ext.JIT_EXTENSION_VERSIONER.bump_version_if_changed
+
+        def reserve(*args, **kwargs):
+            version = bump_version(*args, **kwargs)
+            if version == 0:
+                older_reserved.set()
+                self.assertTrue(release_older.wait(timeout=300))
+            return version
+
+        with tempfile.TemporaryDirectory(prefix="jit_reorder_") as build_dir:
+            source = Path(build_dir) / "main.cpp"
+            header = source.with_name("generated.h")
+            header.write_text("#define OFFSET 0\n")
+            source.write_text(
+                '#include "generated.h"\nint main() { return VALUE + OFFSET; }\n'
+            )
+
+            def load(value):
+                define = "/D" if IS_WINDOWS else "-D"
+                return ext.load(
+                    name=source.parent.name,
+                    sources=[str(source)],
+                    extra_cflags=[f"{define}VALUE={value}"],
+                    build_directory=build_dir,
+                    is_python_module=False,
+                    is_standalone=True,
+                )
+
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                mock.patch.object(
+                    ext.JIT_EXTENSION_VERSIONER,
+                    "bump_version_if_changed",
+                    side_effect=reserve,
+                ),
+            ):
+                older = pool.submit(load, 3)
+                try:
+                    self.assertTrue(older_reserved.wait(timeout=300))
+                    self.assertEqual(subprocess.run([load(13)]).returncode, 13)
+                finally:
+                    release_older.set()
+                self.assertEqual(subprocess.run([older.result()]).returncode, 3)
+
+            header.unlink()
+            with mock.patch.object(
+                ext, "_run_ninja_build", wraps=ext._run_ninja_build
+            ) as ninja:
+                self.assertEqual(subprocess.run([load(13)]).returncode, 13)
+                ninja.assert_not_called()
 
     def test_jit_stale_lock_file_does_not_deadlock(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/189245:
